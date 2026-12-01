@@ -27,7 +27,7 @@ import tempfile
 import time
 
 APP = '/Applications/Orca.app'
-APP_BIN = APP + '/Contents/MacOS/Orca'
+BUNDLE_ID = 'com.stablyai.orca'
 ORCA_CLI = APP + '/Contents/Resources/bin/orca'
 DB = Path('~/Library/Application Support/orca/profiles/local-default/profile-state.db').expanduser()
 SUPPORTED_DOMAIN_VERSIONS = {1}  # Settings document versions verified in jdip/orca-pod#6 and #38.
@@ -47,7 +47,16 @@ def app_version():
 
 
 def orca_running():
-    return subprocess.run(['pgrep', '-f', APP_BIN], capture_output=True).returncode == 0
+    """Whether the Orca app itself is running, by its bundle registration with LaunchServices.
+
+    Orca's background daemon and per-session supervisors outlive the app and carry its executable path in their
+    arguments, so a process-path match never sees Orca quit; they are not registered as the app. Reading `running`
+    neither launches Orca nor sends it an Apple event. A check that cannot answer counts as running, so the helper
+    never writes the store while Orca might be up.
+    """
+    out = subprocess.run(['osascript', '-e', f'application id "{BUNDLE_ID}" is running'],
+                         capture_output=True, text=True)
+    return out.returncode != 0 or out.stdout.strip() != 'false'
 
 
 def read_settings(conn):

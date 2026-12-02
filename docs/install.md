@@ -223,7 +223,11 @@ manifest. The helper quits Orca gracefully (never
 force-killing it), saves the previous `settings` document (its payload, hash,
 revision and timestamp, nothing else from the profile store) to an owner-only
 file under `backups/<timestamp>/`, patches the document, relaunches Orca and
-verifies the values survived startup. If anything fails after the write, it
+verifies the values survived startup. When the values survived but Orca's
+runtime did not come up in time, typically because Orca is waiting on a startup
+dialog only you can answer, the helper keeps the patch and reports success with
+that caveat, and the next installer run's preflight confirms the settings. If
+anything else fails after the write, it
 restores the saved document before Orca starts again, quitting Orca first when
 the failure shows up after the relaunch. The installer keeps the restoration
 record in the manifest until the change is verified as applied or as restored.

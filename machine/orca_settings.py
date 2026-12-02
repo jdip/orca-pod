@@ -7,9 +7,11 @@ exits. The installer waits on the --result file, and a later installer run repor
 installer did not survive the restart. The helper quits Orca.app gracefully, saves the previous
 `settings` document (payload, content_hash, revision, updated_at) to a new private --backup file,
 patches that document, relaunches Orca, waits for the runtime, verifies the patch survived and writes
-a JSON result. On any failure after the write it restores the saved document
-before Orca starts, quitting Orca again first when the failure is found after the relaunch, and reports
-whether the restore was verified. Orca is never force-killed. The gate is the settings schema, not the
+a JSON result. When every patched value survived in the store but the runtime was not ready in time (Orca may
+be waiting on a startup dialog only a human can answer), it keeps the patch, leaves Orca running and finishes ok
+with `waiting_on_startup`; the installer's next preflight rechecks the values. On any other failure after the
+write it restores the saved document before Orca starts, quitting Orca again first when the failure is found
+after the relaunch, and reports whether the restore was verified. Orca is never force-killed. The gate is the settings schema, not the
 app version: an unsupported settings domain_version, or a target key that is missing or has an unexpected
 type or value, is refused with nothing changed; the app version is only recorded. Terminal agent sessions
 run under Orca's terminal host, so they survive the restart; an Orca native chat session runs inside the
@@ -248,8 +250,11 @@ def main():
     survived = all(after.get(k) == v for k, v in patch.items())
     if ready and survived:
         finish(True, runtime_ready=ready, survived=survived, revision_after=doc['revision'])
+    if survived:  # The store kept the patch, so a startup Orca has not finished is no reason to undo it.
+        finish(True, runtime_ready=ready, survived=survived, revision_after=doc['revision'], waiting_on_startup=True)
 
-    # 5. Roll back: quit Orca again, restore the saved document before it starts, then relaunch.
+    # 5. Roll back the patch that did not survive: quit Orca again, restore the saved document before it starts,
+    # then relaunch.
     if orca_running() and not quit_orca():
         finish(False, error='the patch was not verified and Orca did not quit for the restore',
                runtime_ready=ready, survived=survived, restore_verified=False)

@@ -1848,7 +1848,10 @@ def patch_report(outcome):
         detail = outcome.get('after') if outcome['ok'] else outcome.get('error')
         return (f'{"ok" if outcome["ok"] else "FAILED"} {json.dumps(detail)}'
                 + (f'; restored: {outcome.get("restore_verified", False)}'
-                   if outcome.get('written') and not outcome['ok'] else '') + stale
+                   if outcome.get('written') and not outcome['ok'] else '')
+                + ('; Orca relaunched but its runtime was not ready (it may be waiting on a startup dialog); the '
+                   'next installer run confirms the settings' if outcome['ok'] and outcome.get('waiting_on_startup')
+                   else '') + stale
                 + ('; the job is still finishing' if outcome.get('running') else ''))
     steps = outcome.get('steps')
     last = steps[-1].get('step') if isinstance(steps, list) and steps and isinstance(steps[-1], dict) else None

@@ -1849,6 +1849,7 @@ def patch_report(outcome):
         return (f'{"ok" if outcome["ok"] else "FAILED"} {json.dumps(detail)}'
                 + (f'; restored: {outcome.get("restore_verified", False)}'
                    if outcome.get('written') and not outcome['ok'] else '')
+                + (f' ({outcome["not_restored"]})' if outcome.get('not_restored') else '')
                 + ('; the settings read back as written, but relaunched Orca was not ready (it may be waiting on '
                    'a startup dialog)' if outcome['ok'] and outcome.get('waiting_on_startup')
                    else '') + stale

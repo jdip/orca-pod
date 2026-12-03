@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Apply Orca app settings while Orca is quit (macOS); see docs/install.md.
 
-The installer launches this helper detached and waits on its --result file. It quits Orca.app
-gracefully, saves the previous `settings` document (payload, content_hash, revision, updated_at) to a
-new private --backup file, patches that document, relaunches Orca, waits for the runtime, verifies the
-patch survived and writes a JSON result. On any failure after the write it restores the saved document
-before Orca starts, quitting Orca again first when the failure is found after the relaunch, and reports
-whether the restore was verified. Orca is never force-killed. The gate is the settings schema, not the
+The installer launches this helper as a one-shot launchd job in the user's GUI domain, outside Orca's
+process tree, so quitting Orca does not end it; the job removes itself and its plist when the helper
+exits. The installer waits on the --result file, and a later installer run reports it when the
+installer did not survive the restart. The helper quits Orca.app gracefully, saves the previous
+`settings` document (payload, content_hash, revision, updated_at) to a new private --backup file,
+patches that document, relaunches Orca, waits for the runtime, verifies the patch survived and writes
+a JSON result. When every patched value survived in the store but the runtime was not ready in time (Orca may
+be waiting on a startup dialog only a human can answer), it keeps the patch, leaves Orca running and finishes ok
+with `waiting_on_startup`; the installer's next preflight rechecks the values. On any other failure after the
+write it restores the saved document before Orca starts, quitting Orca again first when the failure is found
+after the relaunch, and reports whether the restore was verified. Orca is never force-killed. The gate is the settings schema, not the
 app version: an unsupported settings domain_version, or a target key that is missing or has an unexpected
-type or value, is refused with nothing changed; the app version is only recorded. Agent sessions run under
-Orca's terminal host, so they survive the restart.
+type or value, is refused with nothing changed; the app version is only recorded. Terminal agent sessions
+run under Orca's terminal host, so they survive the restart; an Orca native chat session runs inside the
+app and is interrupted, while this job completes the patch.
 """
 import argparse
 import hashlib
@@ -23,7 +29,7 @@ import tempfile
 import time
 
 APP = '/Applications/Orca.app'
-APP_BIN = APP + '/Contents/MacOS/Orca'
+BUNDLE_ID = 'com.stablyai.orca'
 ORCA_CLI = APP + '/Contents/Resources/bin/orca'
 DB = Path('~/Library/Application Support/orca/profiles/local-default/profile-state.db').expanduser()
 SUPPORTED_DOMAIN_VERSIONS = {1}  # Settings document versions verified in jdip/orca-pod#6 and #38.
@@ -43,7 +49,16 @@ def app_version():
 
 
 def orca_running():
-    return subprocess.run(['pgrep', '-f', APP_BIN], capture_output=True).returncode == 0
+    """Whether the Orca app itself is running, by its bundle registration with LaunchServices.
+
+    Orca's background daemon and per-session supervisors outlive the app and carry its executable path in their
+    arguments, so a process-path match never sees Orca quit; they are not registered as the app. Reading `running`
+    neither launches Orca nor sends it an Apple event. A check that cannot answer counts as running, so the helper
+    never writes the store while Orca might be up.
+    """
+    out = subprocess.run(['osascript', '-e', f'application id "{BUNDLE_ID}" is running'],
+                         capture_output=True, text=True)
+    return out.returncode != 0 or out.stdout.strip() != 'false'
 
 
 def read_settings(conn):
@@ -235,8 +250,11 @@ def main():
     survived = all(after.get(k) == v for k, v in patch.items())
     if ready and survived:
         finish(True, runtime_ready=ready, survived=survived, revision_after=doc['revision'])
+    if survived:  # The store kept the patch, so a startup Orca has not finished is no reason to undo it.
+        finish(True, runtime_ready=ready, survived=survived, revision_after=doc['revision'], waiting_on_startup=True)
 
-    # 5. Roll back: quit Orca again, restore the saved document before it starts, then relaunch.
+    # 5. Roll back the patch that did not survive: quit Orca again, restore the saved document before it starts,
+    # then relaunch.
     if orca_running() and not quit_orca():
         finish(False, error='the patch was not verified and Orca did not quit for the restore',
                runtime_ready=ready, survived=survived, restore_verified=False)

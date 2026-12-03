@@ -209,32 +209,85 @@ that changes the algorithm shows up as the review prompt returning.
 Orca has no settings CLI, so the installer launches `machine/orca_settings.py`
 as a one-shot launchd job and waits on its result file under
 `~/.local/state/orca-pod/` ([launch and result](#settings-job-launch-and-result)). The
-helper is gated on the settings schema verified in
+helper refuses with nothing changed unless two read-only gates pass, at
+preflight while Orca runs and again after quitting Orca, before the backup and
+write.
+
+The **store format gate** recognizes only the profile store format that Orca
+1.4.285 uses, in `profiles/local-default/profile-state.db`
+([#219](https://github.com/jdip/orca-pod/issues/219)). All database reads share
+one SQLite read transaction on a read-only connection, so a concurrent Orca
+write cannot produce a false mismatch. It requires:
+
+- SQLite `PRAGMA user_version` 3 and a clean `quick_check`;
+- `profile_state_meta` with exactly `key TEXT PRIMARY KEY NOT NULL` and
+  `value TEXT NOT NULL`, and `profile_state_documents` with exactly `domain TEXT
+  PRIMARY KEY NOT NULL`, `payload TEXT NOT NULL`, `domain_version INTEGER NOT
+  NULL`, `revision INTEGER NOT NULL`, `updated_at INTEGER NOT NULL` and
+  `content_hash TEXT NOT NULL`, read through `PRAGMA table_info` (name, declared
+  type, `NOT NULL`, primary key);
+- exactly one `profile_state_meta` row whose `key` is `profile_id`, with the
+  name of the database's profile directory (`local-default`) as its `value`;
+- a **store revision**: the `value` of the `profile_state_meta` row whose `key`
+  is `revision`, as decimal text;
+- a `settings` row with `domain_version` 1, a `content_hash` equal to the SHA-256
+  of its payload, a strict JSON object payload (no `NaN` or `Infinity`, which
+  Orca's `JSON.parse` rejects) and a `revision` no greater than the store
+  revision, and no `settings` rows in `profile_state_document_parts` or
+  `profile_state_document_parts_meta`;
+- `profile-state.db.authority` reading exactly `sqlite` and a newline, and no
+  `orca-data.json` beside the database.
+
+The **settings schema gate** is the schema verified in
 [#6](https://github.com/jdip/orca-pod/issues/6) and
-[#38](https://github.com/jdip/orca-pod/issues/38), not on the Orca version: it
-requires a supported settings `domain_version` (1 today) and a read-only check
-that each target key exists with the expected type and, for `branchPrefix` and
+[#38](https://github.com/jdip/orca-pod/issues/38), not the Orca version: it
+requires a supported settings `domain_version` (1 today) and that each target
+key exists with the expected type and, for `branchPrefix` and
 `agentPermissionDefault`, one of the values Orca accepts, for both the current
-and the new value. It repeats the check after quitting Orca, before the backup and
-write. The Orca version is informational: the helper's result file records it, and an
-owned manifest record keeps the app and settings versions it was last seen on,
-even when the settings already match. The installer first records the previous values in the
-manifest. The helper quits Orca gracefully (never
-force-killing it), saves the previous `settings` document (its payload, hash,
-revision and timestamp, nothing else from the profile store) to an owner-only
-file under `backups/<timestamp>/`, patches the document, relaunches Orca and
-verifies the values survived startup. When the values survived but Orca's
-runtime did not come up in time, typically because Orca is waiting on a startup
-dialog only you can answer, the helper keeps the patch and reports success with
-that caveat, and the next installer run's preflight confirms the settings. If
-anything else fails after the write, it
-restores the saved document before Orca starts again, quitting Orca first when
-the failure shows up after the relaunch. The installer keeps the restoration
-record in the manifest until the change is verified as applied or as restored.
-When the values already match, nothing is restarted and no job is created. When
-the schema check fails it refuses and changes nothing; set **Branch prefix** to
-custom `orca` and the default agent permission to full access by hand in Orca's
-settings and rerun with `--skip-orca-settings`.
+and the new value. The payload must also be compact JSON that re-serializes
+unchanged, so the patch rewrites no other key, and the patched payload is
+never serialized with `NaN` or `Infinity`. The Orca version is
+informational: the helper's result file records it, and an owned manifest
+record keeps the app and settings versions it was last seen on, even when the
+settings already match.
+
+The installer first records the previous values in the manifest. The helper
+quits Orca gracefully (never force-killing it), saves the previous `settings`
+document (its payload, hash, revision and timestamp, nothing else from the
+profile store) to an owner-only file under `backups/<timestamp>/`, writes the
+patched document, relaunches Orca and verifies the values survived startup.
+
+The write follows Orca's own store writer. In one `BEGIN IMMEDIATE`
+transaction it takes the new revision as the store revision + 1 and updates the
+`settings` row (the compact JSON payload with only the patched keys changed and
+key order kept, the new revision, `updated_at` in integer milliseconds and
+`content_hash` as the lowercase hex SHA-256 of the payload's UTF-8 bytes) and
+the `revision` row of `profile_state_meta` (the new revision as decimal text).
+The settings update is guarded by the row's old revision and `content_hash`
+and the metadata update by the store revision text the gate read; each must
+change exactly one row, or the transaction rolls back with nothing written. It
+never touches the parts tables, `profile_id`, `user_version`, the `.authority`
+file, Orca's backups or the WAL and SHM files. After the commit it reads back both revisions,
+the payload and the hash, and runs `integrity_check`. Advancing the settings
+row without the store revision leaves a document newer than its store, which
+Orca 1.4.285 refuses at startup with "Orca cannot safely open this profile."
+
+When the values survived but Orca's runtime did not come up in time, typically
+because Orca is waiting on a startup dialog only you can answer, the helper
+keeps the patch and reports success with that caveat, and the next installer
+run's preflight confirms the settings. If anything else fails after the write,
+it restores the saved document before Orca starts again, quitting Orca first
+when the failure shows up after the relaunch. A restore writes the saved
+payload back with the same protocol at a new revision, and only while the
+`settings` row still has the revision and hash of the helper's own write; other
+domains advancing the store revision meanwhile do not block it. If the settings
+changed since, through Orca or a person, the helper keeps the newer document
+and reports the restore as not done, naming the retained backup. The installer
+keeps the restoration record in the manifest until the change is verified as
+applied or as restored. When the values already match, nothing is restarted
+and no job is created. When either gate refuses, nothing changes; set **Branch
+prefix** to custom `orca` and the default agent permission to full access by
+hand in Orca's settings and rerun with `--skip-orca-settings`.
 
 #### Settings job launch and result
 
@@ -264,7 +317,8 @@ The manifest records the job while its result is unsettled; an installer that
 stops waiting after 10 minutes leaves it recorded too. The next installer
 run, dry run or `--apply`, reads the result and reports it under `[orca]` as
 `previous     Orca app settings patch <label>: ok {…}`, or `FAILED <error>`, adding
-`restored: True` or `False` when the helper had written. It reports `ended without a
+`restored: True` or `False` when the helper had written, and why not with the
+retained backup's path when the restore was not done. It reports `ended without a
 result` when the job stopped before finishing. A dry run only reports; `--apply`
 settles the manifest record as the original run would have. While the job is
 still running, `--apply` (without `--skip-orca-settings`) and `--uninstall`

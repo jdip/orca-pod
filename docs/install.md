@@ -226,11 +226,14 @@ write cannot produce a false mismatch. It requires:
   NULL`, `revision INTEGER NOT NULL`, `updated_at INTEGER NOT NULL` and
   `content_hash TEXT NOT NULL`, read through `PRAGMA table_info` (name, declared
   type, `NOT NULL`, primary key);
+- exactly one `profile_state_meta` row whose `key` is `profile_id`, with the
+  name of the database's profile directory (`local-default`) as its `value`;
 - a **store revision**: the `value` of the `profile_state_meta` row whose `key`
   is `revision`, as decimal text;
 - a `settings` row with `domain_version` 1, a `content_hash` equal to the SHA-256
-  of its payload, a JSON object payload and a `revision` no greater than the
-  store revision, and no `settings` rows in `profile_state_document_parts` or
+  of its payload, a strict JSON object payload (no `NaN` or `Infinity`, which
+  Orca's `JSON.parse` rejects) and a `revision` no greater than the store
+  revision, and no `settings` rows in `profile_state_document_parts` or
   `profile_state_document_parts_meta`;
 - `profile-state.db.authority` reading exactly `sqlite` and a newline, and no
   `orca-data.json` beside the database.
@@ -242,7 +245,8 @@ requires a supported settings `domain_version` (1 today) and that each target
 key exists with the expected type and, for `branchPrefix` and
 `agentPermissionDefault`, one of the values Orca accepts, for both the current
 and the new value. The payload must also be compact JSON that re-serializes
-unchanged, so the patch rewrites no other key. The Orca version is
+unchanged, so the patch rewrites no other key, and the patched payload is
+never serialized with `NaN` or `Infinity`. The Orca version is
 informational: the helper's result file records it, and an owned manifest
 record keeps the app and settings versions it was last seen on, even when the
 settings already match.
@@ -259,11 +263,11 @@ transaction it takes the new revision as the store revision + 1 and updates the
 key order kept, the new revision, `updated_at` in integer milliseconds and
 `content_hash` as the lowercase hex SHA-256 of the payload's UTF-8 bytes) and
 the `revision` row of `profile_state_meta` (the new revision as decimal text).
-The settings update is guarded by the row's old revision and the metadata
-update by the store revision text the gate read; each must change exactly one
-row, or the transaction rolls back with nothing written. It never touches the
-parts tables, `profile_id`, `user_version`, the `.authority` file, Orca's
-backups or the WAL and SHM files. After the commit it reads back both revisions,
+The settings update is guarded by the row's old revision and `content_hash`
+and the metadata update by the store revision text the gate read; each must
+change exactly one row, or the transaction rolls back with nothing written. It
+never touches the parts tables, `profile_id`, `user_version`, the `.authority`
+file, Orca's backups or the WAL and SHM files. After the commit it reads back both revisions,
 the payload and the hash, and runs `integrity_check`. Advancing the settings
 row without the store revision leaves a document newer than its store, which
 Orca 1.4.285 refuses at startup with "Orca cannot safely open this profile."

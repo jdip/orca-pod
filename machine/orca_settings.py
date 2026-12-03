@@ -16,9 +16,11 @@ after the relaunch, and reports whether the restore was verified. Orca is never 
 Two read-only gates run at preflight while Orca runs and again after the quit, before any write; a mismatch is
 refused with nothing changed. The store format gate (gate()) recognizes the profile store Orca 1.4.285 uses, all
 database reads in one read transaction: user_version 3 and a clean quick_check; profile_state_meta and
-profile_state_documents with exactly their columns (name, declared type, NOT NULL, primary key); the store revision
-as the decimal-text value of the 'revision' meta row; a settings row with domain_version 1, a content_hash that is
-the SHA-256 of its payload, a JSON object payload and a revision no greater than the store revision; no settings
+profile_state_documents with exactly their columns (name, declared type, NOT NULL, primary key); exactly one
+'profile_id' meta row, equal to the name of the database's profile directory; the store revision as the
+decimal-text value of the 'revision' meta row; a settings row with domain_version 1, a content_hash that is the
+SHA-256 of its payload, a strict JSON object payload (no NaN or Infinity, which Orca's JSON.parse rejects) and a
+revision no greater than the store revision; no settings
 rows in the document parts tables; a `.authority` file reading exactly `sqlite` and a newline; and no
 orca-data.json beside the database. The settings schema gate is the settings schema, not the app version: an
 unsupported settings domain_version, or a target key that is missing or has an unexpected type or value, is
@@ -27,8 +29,8 @@ refused; the app version is only recorded.
 The write follows Orca's own writer (write_settings()): one BEGIN IMMEDIATE transaction sets the settings row's
 compact JSON payload (only the patched keys changed, key order kept), revision (the store revision + 1),
 updated_at (integer milliseconds) and content_hash (lowercase hex SHA-256 of the payload's UTF-8), and sets the
-'revision' meta row to the same revision. Each update is guarded by the value the gate read and must change exactly
-one row, or the transaction rolls back. The helper then reads back both revisions, the payload and the hash, and
+'revision' meta row to the same revision. Each update is guarded by the values the gate read (the settings row's
+revision and content_hash, the store revision text) and must change exactly one row, or the transaction rolls back. The helper then reads back both revisions, the payload and the hash, and
 runs integrity_check. A restore uses the same protocol at a new revision, and only while the settings row still
 has the revision and content_hash of the helper's own write; otherwise it keeps the newer document and reports
 the restore as not done, naming the retained backup. The database path is a parameter of these functions so they
@@ -112,6 +114,13 @@ def store_revision(conn):
     return rows[0][0], int(rows[0][0])
 
 
+def strict_json(text):
+    """Parse text as JSON the way Orca's JSON.parse does, refusing the NaN, Infinity and -Infinity Python accepts."""
+    def refuse(name):
+        raise ValueError(f'non-standard JSON constant {name}')
+    return json.loads(text, parse_constant=refuse)
+
+
 def digest(payload):
     """Orca's content_hash: lowercase hex SHA-256 of the payload's UTF-8 bytes."""
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
@@ -119,8 +128,9 @@ def digest(payload):
 
 def gate(db=DB):
     """The store format gate: return (settings document, store revision text) when db is in the store format Orca
-    1.4.285 uses, or raise RuntimeError naming the first mismatch. All database reads share one read transaction
-    on a read-only connection, so a concurrent Orca write cannot produce a false mismatch; nothing is written."""
+    1.4.285 uses, or raise RuntimeError naming the first mismatch. The expected profile_id is the name of db's
+    directory (local-default for the live store). All database reads share one read transaction on a read-only
+    connection, so a concurrent Orca write cannot produce a false mismatch; nothing is written."""
     db = Path(db)
     authority = Path(f'{db}.authority')
     if not authority.is_file() or authority.read_bytes() != STORE_AUTHORITY:
@@ -141,6 +151,9 @@ def gate(db=DB):
                           for _, name, kind, notnull, _, pk in conn.execute(f'pragma table_info({table})'))
             if found != columns:
                 raise RuntimeError(f'{table} has columns {found}, not {columns}')
+        profile = conn.execute("select value from profile_state_meta where key='profile_id'").fetchall()
+        if profile != [(db.parent.name,)]:
+            raise RuntimeError(f'the profile_id rows are {profile!r}, not exactly one {db.parent.name!r}')
         text, revision = store_revision(conn)
         doc = read_settings(conn)
         for table in ('profile_state_document_parts', 'profile_state_document_parts_meta'):
@@ -155,10 +168,10 @@ def gate(db=DB):
             'content_hash']:
         raise RuntimeError('the settings content_hash does not match its payload')
     try:
-        if not isinstance(json.loads(doc['payload']), dict):
+        if not isinstance(strict_json(doc['payload']), dict):
             raise ValueError
     except ValueError:
-        raise RuntimeError('the settings payload is not a JSON object') from None
+        raise RuntimeError('the settings payload is not a strict JSON object') from None
     if type(doc['revision']) is not int or not 0 <= doc['revision'] <= revision:
         raise RuntimeError(f'the settings revision {doc["revision"]!r} is not within the store revision {revision}')
     return doc, text
@@ -166,19 +179,25 @@ def gate(db=DB):
 
 def patched(payload, patch):
     """The compact JSON payload with only the patched top-level keys changed and key order kept. Refuse a payload
-    that compact re-serialization would change, since that would rewrite keys the patch does not own."""
-    cur = json.loads(payload)
-    if json.dumps(cur, separators=(',', ':'), ensure_ascii=False) != payload:
-        raise RuntimeError('the settings payload is not compact JSON that re-serializes unchanged')
-    cur.update(patch)
-    return json.dumps(cur, separators=(',', ':'), ensure_ascii=False)
+    that compact re-serialization would change, since that would rewrite keys the patch does not own, and never
+    write NaN or Infinity."""
+    def dumps(value):
+        return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    try:
+        cur = strict_json(payload)
+        if dumps(cur) != payload:
+            raise ValueError
+        cur.update(patch)
+        return dumps(cur)
+    except ValueError:
+        raise RuntimeError('the settings payload is not strict compact JSON that re-serializes unchanged') from None
 
 
 def write_settings(doc, store_text, payload, db=DB):
     """Write payload as the settings document the way Orca's own writer does, in one BEGIN IMMEDIATE transaction: the
-    settings row and the 'revision' meta row both take the store revision + 1, each update guarded by the value read
-    in the gate (doc's revision, store_text) and required to change exactly one row, or the transaction rolls back
-    with nothing written. Return the committed {revision, payload, content_hash, updated_at}."""
+    settings row and the 'revision' meta row both take the store revision + 1, each update guarded by the values read
+    in the gate (doc's revision and content_hash, store_text) and required to change exactly one row, or the
+    transaction rolls back with nothing written. Return the committed {revision, payload, content_hash, updated_at}."""
     written = {'revision': int(store_text) + 1, 'payload': payload, 'content_hash': digest(payload),
                'updated_at': time.time_ns() // 1_000_000}
     conn = connect(db, readonly=False)
@@ -187,9 +206,9 @@ def write_settings(doc, store_text, payload, db=DB):
         try:
             documents = conn.execute(
                 'update profile_state_documents set payload=?, revision=?, updated_at=?, content_hash=? '
-                "where domain='settings' and revision=?",
+                "where domain='settings' and revision=? and content_hash=?",
                 (payload, written['revision'], written['updated_at'], written['content_hash'],
-                 doc['revision'])).rowcount
+                 doc['revision'], doc['content_hash'])).rowcount
             meta = conn.execute("update profile_state_meta set value=? where key='revision' and value=?",
                                 (str(written['revision']), store_text)).rowcount
             if (documents, meta) != (1, 1):
@@ -229,8 +248,8 @@ def readback(written, db=DB):
 def restore(saved, written, db=DB):
     """Write the saved settings payload back with the same protocol, at a new revision, while Orca is quit; return
     None when it reads back intact, otherwise why it was not restored. Only a settings document the helper still owns
-    is restored: one whose row keeps the revision and content_hash of the helper's own committed write. A newer
-    document, written by Orca or a person since, is kept. Other domains advancing the store revision do not block
+    is restored: one whose row keeps the revision and content_hash of the helper's own committed write, which the
+    write's guard rechecks inside its transaction. A newer document, written by Orca or a person since, is kept. Other domains advancing the store revision do not block
     a restore."""
     try:
         doc, store_text = gate(db)

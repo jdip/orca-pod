@@ -20,7 +20,7 @@ import time
 
 TIMEOUT_SECONDS = 60
 LIVE_TERMINAL_STATES = {'active', 'retained', 'release_pending', 'release_unknown'}
-IDLE_TERMINAL_STATES = {'reclaimable', 'released'}  # Orca 1.4.241's other terminal states; any other is a gap.
+IDLE_TERMINAL_STATES = {'reclaimable', 'released'}  # Orca 1.4.288's other terminal states; any other is a gap.
 SETTLED_WORKER_STATES = {'succeeded', 'failed'}
 SETTLED_DISPATCH_STATUSES = {'completed', 'failed'}
 WORKER_LIMIT = 100  # worker-list --limit; an unpaged listing this long may be truncated
@@ -130,18 +130,24 @@ def workers():
             raise Gap(f'worker-list for {run} is incomplete')
         rows += listed
     for worker in rows:
-        for name in ('dispatchId', 'workerState', 'terminalState'):
+        for name in ('dispatchId', 'workerState'):
             field(worker, name, str, 'worker')
-        if worker['terminalState'] not in LIVE_TERMINAL_STATES | IDLE_TERMINAL_STATES:
-            raise Gap(f'worker terminalState {worker["terminalState"]!r} is unknown')
         if 'resource' in worker and worker['resource'] is None:
             # A settled dispatch Orca itself reports resource-absent holds no worktree or terminal resource.
+            # A transferred one handed its terminal to a follow-up dispatch, whose own row carries it.
             projection = field(field(worker, 'projection', dict, 'worker'), 'resource', dict, 'worker projection')
-            if (field(projection, 'state', str, 'worker projection resource') != 'absent'
+            state = field(projection, 'state', str, 'worker projection resource')
+            if (state not in ('absent', 'transferred')
                     or field(worker, 'dispatchStatus', str, 'worker') not in SETTLED_DISPATCH_STATUSES):
-                raise Gap(f'worker {worker["dispatchId"]} has no resource but is not a settled resource-absent dispatch')
+                raise Gap(f'worker {worker["dispatchId"]} has no resource but is not a settled resource-absent '
+                          'or transferred dispatch')
+            if state == 'transferred' and 'terminalState' in worker and worker['terminalState'] is None:
+                continue
         else:
             field(field(worker, 'resource', dict, 'worker'), 'worktreeId', str, 'worker resource')
+        field(worker, 'terminalState', str, 'worker')
+        if worker['terminalState'] not in LIVE_TERMINAL_STATES | IDLE_TERMINAL_STATES:
+            raise Gap(f'worker terminalState {worker["terminalState"]!r} is unknown')
     return runs, [worker for worker in rows if worker['resource'] is not None]
 
 
